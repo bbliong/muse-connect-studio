@@ -1,0 +1,95 @@
+{
+  "sheet_source": "C:\\Projects\\MUSE\\blender-studio\\poc-bluey\\assets\\sheet_body_limbs.jpg",
+  "torso_blue_rgb": [
+    0.5411764979362488,
+    0.7686275243759155,
+    0.9372549653053284
+  ],
+  "muzzle_bbox": [
+    135,
+    308,
+    346,
+    399
+  ],
+  "eyes": [
+    {
+      "cx": 149.5,
+      "cy": 250.5,
+      "ew": 99.0,
+      "eh": 135.0
+    },
+    {
+      "cx": 253.0,
+      "cy": 214.0,
+      "ew": 70.0,
+      "eh": 62.0
+    }
+  ],
+  "sprites": {
+    "torso_smile": {
+      "file": "C:\\Projects\\MUSE\\blender-studio\\poc-bluey\\sprites\\torso_smile.png",
+      "width": 370,
+      "height": 628
+    },
+    "torso_halfblink": {
+      "file": "C:\\Projects\\MUSE\\blender-studio\\poc-bluey\\sprites\\torso_halfblink.png",
+      "width": 370,
+      "height": 628
+    },
+    "torso_blink": {
+      "file": "C:\\Projects\\MUSE\\blender-studio\\poc-bluey\\sprites\\torso_blink.png",
+      "width": 370,
+      "height": 628
+    },
+    "torso_talk_mid": {
+      "file": "C:\\Projects\\MUSE\\blender-studio\\poc-bluey\\sprites\\torso_talk_mid.png",
+      "width": 370,
+      "height": 628
+    },
+    "torso_talk": {
+      "file": "C:\\Projects\\MUSE\\blender-studio\\poc-bluey\\sprites\\torso_talk.png",
+      "width": 370,
+      "height": 628
+    },
+    "torso_grin_ee": {
+      "file": "C:\\Projects\\MUSE\\blender-studio\\poc-bluey\\sprites\\torso_grin_ee.png",
+      "width": 370,
+      "height": 628
+    },
+    "torso_laugh": {
+      "file": "C:\\Projects\\MUSE\\blender-studio\\poc-bluey\\sprites\\torso_laugh.png",
+      "width": 370,
+      "height": 628
+    },
+    "arm_near": {
+      "file": "C:\\Projects\\MUSE\\blender-studio\\poc-bluey\\sprites\\arm_near.png",
+      "width": 307,
+      "height": 99
+    },
+    "arm_near_open": {
+      "file": "C:\\Projects\\MUSE\\blender-studio\\poc-bluey\\sprites\\arm_near_open.png",
+      "width": 307,
+      "height": 99
+    },
+    "arm_far": {
+      "file": "C:\\Projects\\MUSE\\blender-studio\\poc-bluey\\sprites\\arm_far.png",
+      "width": 307,
+      "height": 97
+    },
+    "leg_near": {
+      "file": "C:\\Projects\\MUSE\\blender-studio\\poc-bluey\\sprites\\leg_near.png",
+      "width": 125,
+      "height": 260
+    },
+    "leg_far": {
+      "file": "C:\\Projects\\MUSE\\blender-studio\\poc-bluey\\sprites\\leg_far.png",
+      "width": 125,
+      "height": 258
+    },
+    "tail": {
+      "file": "C:\\Projects\\MUSE\\blender-studio\\poc-bluey\\sprites\\tail.png",
+      "width": 243,
+      "height": 116
+    }
+  }
+}

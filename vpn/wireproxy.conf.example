@@ -1,0 +1,17 @@
+# Muse Connect Desktop — WireGuard userspace (wireproxy), build personal.
+# Berisi kunci privat client yang sama dengan APK Android. JANGAN dibagikan.
+[Interface]
+Address = 10.66.66.2/32
+PrivateKey = GANTI_DENGAN_NILAI_ASLI
+MTU = 1280
+DNS = 1.1.1.1
+
+[Peer]
+PublicKey = R7bkNMJq3s/E5vKDXsIID2MqvFX6I/LYI0EXA//fHEA=
+PreSharedKey = GANTI_DENGAN_NILAI_ASLI
+AllowedIPs = 0.0.0.0/0
+Endpoint = 141.98.196.169:51820
+PersistentKeepalive = 25
+
+[Socks5]
+BindAddress = 127.0.0.1:1080

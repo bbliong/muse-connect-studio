@@ -1,0 +1,913 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bluey POC v4 — HTML5 Canvas 2D</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: #141418;
+      color: #f3f0e8;
+      font-family: system-ui, -apple-system, sans-serif;
+      overflow: hidden;
+    }
+    body {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+    }
+    #stage-wrap {
+      position: relative;
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas#stage {
+      width: 1920px;
+      height: 1080px;
+      max-width: 100vw;
+      max-height: 100vh;
+      aspect-ratio: 16 / 9;
+      display: block;
+      background: #f2e6c7;
+    }
+    #controls {
+      display: none;
+      position: fixed;
+      bottom: 16px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(18, 22, 30, 0.86);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 12px;
+      padding: 8px 14px;
+      gap: 12px;
+      align-items: center;
+      backdrop-filter: blur(8px);
+      z-index: 20;
+    }
+    body.preview-mode #controls { display: flex; }
+    #controls button {
+      background: #4fa6e8;
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 6px 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    #controls input[type="range"] { width: 320px; accent-color: #4fa6e8; }
+    #controls span { font-size: 13px; font-variant-numeric: tabular-nums; min-width: 110px; }
+  </style>
+</head>
+<body>
+  <div id="stage-wrap">
+    <canvas id="stage" width="1920" height="1080"></canvas>
+  </div>
+  <div id="controls">
+    <button id="btn-play" type="button">Pause</button>
+    <input id="scrubber" type="range" min="1" max="300" value="1" />
+    <span id="time-readout">f001 / 0.00s</span>
+  </div>
+
+  <script>
+    (() => {
+      const W = 1920;
+      const H = 1080;
+      const FPS = 30;
+      const FRAME_COUNT = 300;
+
+      const stageCanvas = document.getElementById("stage");
+      const stageCtx = stageCanvas.getContext("2d", { alpha: false });
+
+      function createOffscreen(w, h) {
+        const c = document.createElement("canvas");
+        c.width = w;
+        c.height = h;
+        return c;
+      }
+
+      const contactCanvas = createOffscreen(W, H);
+      const contactCtx = contactCanvas.getContext("2d", { alpha: false });
+
+      // ---------------- Math & Easing (exact port of build_bluey_v4_hybrid.py) ----------------
+      function clamp01(x) {
+        return x <= 0 ? 0 : x >= 1 ? 1 : x;
+      }
+      function smoothstep(e0, e1, x) {
+        if (e1 <= e0) return x >= e1 ? 1 : 0;
+        const t = clamp01((x - e0) / (e1 - e0));
+        return t * t * (3 - 2 * t);
+      }
+      function smootherstep(e0, e1, x) {
+        if (e1 <= e0) return x >= e1 ? 1 : 0;
+        const t = clamp01((x - e0) / (e1 - e0));
+        return t * t * t * (t * (t * 6 - 15) + 10);
+      }
+      function plateau_c2(a, b, c, d, x) {
+        return smootherstep(a, b, x) * (1 - smootherstep(c, d, x));
+      }
+      function mix(a, b, t) {
+        return a + (b - a) * t;
+      }
+      const DEG = Math.PI / 180;
+
+      // ---------------- Camera & World Mapping (exact Ortho 11.40 @ (0.05, 3.92)) ----------------
+      const CAM_X = 0.05;
+      const CAM_Z = 3.92;
+      const ORTHO_W = 11.40;
+      const PPU = W / ORTHO_W; // px per Blender unit (~168.421)
+
+      function wx(x) { return (x - CAM_X) * PPU + W * 0.5; }
+      function wz(z) { return H * 0.5 - (z - CAM_Z) * PPU; }
+
+      // ---------------- 2D Affine Helpers ----------------
+      function matMul(A, B) {
+        return {
+          a: A.a * B.a + A.c * B.b,
+          b: A.b * B.a + A.d * B.b,
+          c: A.a * B.c + A.c * B.d,
+          d: A.b * B.c + A.d * B.d,
+          tx: A.a * B.tx + A.c * B.ty + A.tx,
+          ty: A.b * B.tx + A.d * B.ty + A.ty,
+        };
+      }
+      function matTransform(M, x, z) {
+        return [M.a * x + M.c * z + M.tx, M.b * x + M.d * z + M.ty];
+      }
+      function makeBoneLocalMat(pivotX, pivotZ, angleRad, dx = 0, dz = 0, sx = 1, sz = 1) {
+        // Local bone transform around rest head (pivotX, pivotZ):
+        // T(pivot + d) * R(angleRad) * S(sx, sz) * T(-pivot)
+        // Note: in world (+X right, +Z up), positive Blender rotation around +Y_into_screen
+        // rotates +X -> -Z and +Z -> +X:
+        // x' = cos(a)*x + sin(a)*z
+        // z' = -sin(a)*x + cos(a)*z
+        const ca = Math.cos(angleRad);
+        const sa = Math.sin(angleRad);
+        const a = ca * sx;
+        const c = sa * sz;
+        const b = -sa * sx;
+        const d = ca * sz;
+        const tx = pivotX + dx - (a * pivotX + c * pivotZ);
+        const ty = pivotZ + dz - (b * pivotX + d * pivotZ);
+        return { a, b, c, d, tx, ty };
+      }
+
+      // ---------------- Asset Loading ----------------
+      const EXPR_NAMES = [
+        "torso_smile",
+        "torso_halfblink",
+        "torso_blink",
+        "torso_talk_mid",
+        "torso_talk",
+        "torso_grin_ee",
+        "torso_laugh",
+      ];
+      const ASSET_FILES = {
+        bg: "assets/bg_living_room.jpg",
+        arm_near_open: "assets/arm_near_open.png",
+        arm_far: "assets/arm_far.png",
+        leg_near: "assets/leg_near.png",
+        leg_far: "assets/leg_far.png",
+        tail: "assets/tail.png",
+      };
+      for (const e of EXPR_NAMES) ASSET_FILES[e] = `assets/${e}.png`;
+
+      const images = {};
+      let meta = null;
+
+      function loadImage(src) {
+        return new Promise((resolve, reject) => {
+          const img = new Image();
+          img.onload = () => resolve(img);
+          img.onerror = () => reject(new Error(`Failed to load ${src}`));
+          img.src = src;
+        });
+      }
+
+      window.assetsReady = (async () => {
+        const [metaRes, ...loaded] = await Promise.all([
+          fetch("assets/sprites_meta.json").then((r) => r.json()),
+          ...Object.entries(ASSET_FILES).map(async ([k, src]) => [k, await loadImage(src)]),
+        ]);
+        meta = metaRes;
+        for (const [k, img] of loaded) images[k] = img;
+      })();
+
+      // ---------------- Expression Schedule (exact CONSTANT swaps) ----------------
+      const EXPR_SCHEDULE = [
+        [1, "torso_smile"],
+        [12, "torso_halfblink"],
+        [14, "torso_blink"],
+        [17, "torso_halfblink"],
+        [19, "torso_smile"],
+        [48, "torso_talk_mid"],
+        [50, "torso_talk"],
+        [72, "torso_talk_mid"],
+        [75, "torso_grin_ee"],
+        [98, "torso_talk_mid"],
+        [101, "torso_talk"],
+        [125, "torso_talk_mid"],
+        [128, "torso_smile"],
+        [148, "torso_halfblink"],
+        [150, "torso_blink"],
+        [153, "torso_halfblink"],
+        [155, "torso_smile"],
+        [195, "torso_talk_mid"],
+        [197, "torso_laugh"],
+        [226, "torso_talk_mid"],
+        [229, "torso_smile"],
+        [262, "torso_halfblink"],
+        [264, "torso_blink"],
+        [267, "torso_halfblink"],
+        [269, "torso_smile"],
+      ];
+
+      function getExpressionAtTime(t) {
+        const f = Math.floor(t * FPS + 1e-6) + 1;
+        let active = "torso_smile";
+        for (const [kf, name] of EXPR_SCHEDULE) {
+          if (f >= kf) active = name;
+          else break;
+        }
+        return active;
+      }
+
+      const MOTION_ARC_SCHEDULE = [
+        [1, false],
+        [102, true],
+        [108, false],
+        [112, true],
+        [118, false],
+        [122, true],
+        [130, false],
+      ];
+      function showMotionArcsAtTime(t) {
+        const f = Math.floor(t * FPS + 1e-6) + 1;
+        let show = false;
+        for (const [kf, val] of MOTION_ARC_SCHEDULE) {
+          if (f >= kf) show = val;
+          else break;
+        }
+        return show;
+      }
+
+      // ---------------- Choreography Evaluation ----------------
+      function evaluateRig(t) {
+        const wave_arm_env = plateau_c2(0.85, 1.55, 4.15, 4.82, t);
+        const wave_fore_env = plateau_c2(0.91, 1.61, 4.21, 4.88, t);
+        const wave_hand_env = plateau_c2(0.96, 1.66, 4.26, 4.93, t);
+
+        const d_arm =
+          (plateau_c2(0.85, 1.55, 4.15, 4.82, t + 0.02) -
+            plateau_c2(0.85, 1.55, 4.15, 4.82, t - 0.02)) /
+          0.04;
+        const d_arm_lag =
+          (plateau_c2(0.91, 1.61, 4.21, 4.88, t + 0.02) -
+            plateau_c2(0.91, 1.61, 4.21, 4.88, t - 0.02)) /
+          0.04;
+        const d_arm_norm = Math.max(-1, Math.min(1, d_arm / 2.6));
+        const d_arm_lag_norm = Math.max(-1, Math.min(1, d_arm_lag / 2.6));
+
+        const arm_settle =
+          t >= 4.78 && t <= 5.25
+            ? 3.5 * Math.exp(-9.0 * (t - 4.78)) * Math.sin(18.0 * (t - 4.78))
+            : 0.0;
+
+        const wave_osc_env = plateau_c2(1.45, 1.85, 3.85, 4.20, t);
+        const w_osc = 7.4;
+        const tw_w = t - 1.55;
+
+        const tail_wag_env = plateau_c2(3.15, 3.45, 4.15, 4.50, t);
+        const ant_env = plateau_c2(5.52, 5.92, 6.32, 6.66, t);
+        const ant_fore_env = plateau_c2(5.58, 5.98, 6.36, 6.70, t);
+
+        const jump_active = t >= 6.45 && t <= 7.66;
+        const u_jump = jump_active ? clamp01((t - 6.45) / (7.66 - 6.45)) : 0.0;
+        const jump_hz = jump_active ? 0.85 * Math.pow(Math.sin(Math.PI * u_jump), 0.72) : 0.0;
+        const jump_pose = plateau_c2(6.42, 6.70, 7.36, 7.68, t);
+        const jump_arm_env = plateau_c2(6.36, 6.72, 7.35, 7.95, t);
+        const d_jarm =
+          (plateau_c2(6.36, 6.72, 7.35, 7.95, t + 0.02) -
+            plateau_c2(6.36, 6.72, 7.35, 7.95, t - 0.02)) /
+          0.04;
+        const d_jarm_norm = Math.max(-1, Math.min(1, d_jarm / 2.6));
+
+        const jump_stretch =
+          (t >= 6.45 && t <= 6.70 ? Math.pow(Math.sin(Math.PI * clamp01((t - 6.45) / 0.25)), 2) : 0) +
+          (t >= 7.42 && t <= 7.66 ? Math.pow(Math.sin(Math.PI * clamp01((t - 7.42) / 0.24)), 2) : 0);
+
+        const u_land = t >= 7.65 && t <= 8.01 ? clamp01((t - 7.65) / 0.36) : 0.0;
+        const land_sq = t >= 7.65 && t <= 8.01 ? Math.pow(Math.sin(Math.PI * u_land), 1.4) : 0.0;
+
+        const hip_z = -0.07 * ant_env + jump_hz - 0.095 * land_sq;
+        const sz = (1.0 - 0.045 * ant_env) * (1.0 + 0.065 * jump_stretch) * (1.0 - 0.07 * land_sq);
+        const sx = 1.0 / sz;
+
+        const counter_wave = -0.45 * wave_osc_env * Math.sin(w_osc * tw_w);
+        const spine_deg = 1.2 * wave_arm_env + counter_wave + 2.0 * ant_env - 1.0 * jump_pose;
+        const chest_deg = 0.8 * wave_arm_env + 0.8 * counter_wave + 1.6 * ant_env - 0.8 * jump_pose;
+
+        const head_phrase =
+          -2.2 * plateau_c2(1.50, 1.85, 2.35, 2.55, t) +
+          1.5 * plateau_c2(2.45, 2.70, 3.15, 3.35, t) -
+          1.8 * plateau_c2(3.30, 3.55, 4.10, 4.40, t);
+        const head_deg = head_phrase - 1.8 * ant_env + 2.0 * jump_pose;
+        const ear_deg = 2.5 * jump_pose - 3.5 * land_sq;
+
+        let an_u = -88.0 + arm_settle;
+        let an_f = 4.0 + 0.5 * arm_settle;
+        let an_h = 2.0;
+
+        an_u = mix(an_u, 24.0 + wave_osc_env * 3.2 * Math.sin(w_osc * tw_w), wave_arm_env);
+        an_f =
+          mix(an_f, 28.0 + wave_osc_env * 19.0 * Math.sin(w_osc * tw_w - 0.55), wave_fore_env) -
+          16.0 * d_arm_norm;
+        an_h =
+          mix(an_h, wave_osc_env * 16.0 * Math.sin(w_osc * tw_w - 1.35), wave_hand_env) -
+          14.0 * d_arm_lag_norm;
+
+        an_u = mix(an_u, -34.0, ant_env);
+        an_f = mix(an_f, -48.0, ant_fore_env);
+        an_h = mix(an_h, -8.0, ant_fore_env);
+
+        an_u = mix(an_u, 34.0, jump_arm_env);
+        an_f = mix(an_f, 4.0, jump_arm_env) - 12.0 * d_jarm_norm;
+        an_h = mix(an_h, 4.0, jump_arm_env) - 10.0 * d_jarm_norm;
+
+        let af_u = 88.0 - 0.5 * arm_settle;
+        let af_f = -4.0;
+        let af_h = -2.0;
+        af_u = mix(af_u, 50.0, ant_env);
+        af_f = mix(af_f, -16.0, ant_fore_env);
+        af_u = mix(af_u, -34.0, jump_arm_env);
+        af_f = mix(af_f, -4.0, jump_arm_env) + 12.0 * d_jarm_norm;
+        af_h = mix(af_h, -4.0, jump_arm_env) + 10.0 * d_jarm_norm;
+
+        const ln_t = mix(0.0, 30.0, jump_pose);
+        const lf_t = mix(0.0, -30.0, jump_pose);
+
+        const wag_val = tail_wag_env * Math.sin(18.0 * (t - 3.15));
+        const t1_deg = -2.0 + 9.0 * wag_val + 8.0 * jump_pose;
+        const t2_deg = -2.0 + 13.0 * tail_wag_env * Math.sin(18.0 * (t - 3.15) - 0.6) + 6.0 * jump_pose;
+        const t3_deg = 0.0 + 17.0 * tail_wag_env * Math.sin(18.0 * (t - 3.15) - 1.2) + 4.0 * jump_pose;
+
+        // Proportions & World Rest Coordinates (exact match to build_bluey_v4_hybrid.py)
+        const floor_z = 1.85;
+        const ppu_torso = 200.0;
+        const tw = meta.sprites.torso_smile.width / ppu_torso;
+        const th = meta.sprites.torso_smile.height / ppu_torso;
+        const torso_z0 = floor_z + 0.60;
+        const torso_z1 = torso_z0 + th;
+        const torso_x0 = -0.5 * tw;
+        const torso_x1 = +0.5 * tw;
+
+        const ppu_leg = 215.0;
+        const leg_w = meta.sprites.leg_near.width / ppu_leg;
+        const leg_h = meta.sprites.leg_near.height / ppu_leg;
+        const leg_z0 = floor_z - 0.035;
+        const leg_z1 = leg_z0 + leg_h;
+        const leg_near_cx = -0.26;
+        const leg_far_cx = +0.30;
+        const leg_near_x0 = leg_near_cx - 0.38 * leg_w;
+        const leg_near_x1 = leg_near_x0 + leg_w;
+        const leg_far_x0 = leg_far_cx - 0.38 * leg_w;
+        const leg_far_x1 = leg_far_x0 + leg_w;
+
+        const ppu_arm = 240.0;
+        const arm_len = meta.sprites.arm_near_open.width / ppu_arm;
+        const arm_h = (meta.sprites.arm_near_open.height / ppu_arm) * 0.82;
+        const sh_near_x = -0.52, sh_near_z = torso_z0 + 1.02;
+        const sh_far_x = +0.52, sh_far_z = torso_z0 + 1.00;
+
+        const ppu_tail = 215.0;
+        const tail_len = meta.sprites.tail.width / ppu_tail;
+        const tail_h = meta.sprites.tail.height / ppu_tail;
+        const tail_root_x = -0.52, tail_root_z = torso_z0 + 0.30;
+
+        // Forward Kinematics Matrices + Cumulative Angles
+        const M_hip = makeBoneLocalMat(0.0, torso_z0, 0.0, 0.0, hip_z, sx, sz);
+        const a_hip = 0.0;
+
+        const M_spine = matMul(M_hip, makeBoneLocalMat(0.0, torso_z0 + 0.65, spine_deg * DEG));
+        const a_spine = a_hip + spine_deg * DEG;
+
+        const M_chest = matMul(M_spine, makeBoneLocalMat(0.0, torso_z0 + 1.35, chest_deg * DEG));
+        const a_chest = a_spine + chest_deg * DEG;
+
+        const M_head = matMul(M_chest, makeBoneLocalMat(0.0, torso_z0 + 2.05, head_deg * DEG));
+        const a_head = a_chest + head_deg * DEG;
+
+        const M_ear = matMul(M_head, makeBoneLocalMat(0.0, torso_z0 + 2.75, ear_deg * DEG));
+        const a_ear = a_head + ear_deg * DEG;
+
+        const M_an_u = matMul(M_chest, makeBoneLocalMat(sh_near_x, sh_near_z, an_u * DEG));
+        const a_an_u = a_chest + an_u * DEG;
+        const M_an_f = matMul(M_an_u, makeBoneLocalMat(sh_near_x - 0.50 * arm_len, sh_near_z, an_f * DEG));
+        const a_an_f = a_an_u + an_f * DEG;
+        const M_an_h = matMul(M_an_f, makeBoneLocalMat(sh_near_x - 0.78 * arm_len, sh_near_z, an_h * DEG));
+        const a_an_h = a_an_f + an_h * DEG;
+
+        const M_af_u = matMul(M_chest, makeBoneLocalMat(sh_far_x, sh_far_z, af_u * DEG));
+        const a_af_u = a_chest + af_u * DEG;
+        const M_af_f = matMul(M_af_u, makeBoneLocalMat(sh_far_x + 0.50 * arm_len, sh_far_z, af_f * DEG));
+        const a_af_f = a_af_u + af_f * DEG;
+        const M_af_h = matMul(M_af_f, makeBoneLocalMat(sh_far_x + 0.78 * arm_len, sh_far_z, af_h * DEG));
+        const a_af_h = a_af_f + af_h * DEG;
+
+        const knee_z = floor_z + 0.54;
+        const ankle_z = floor_z + 0.22;
+        const M_ln_t = matMul(M_hip, makeBoneLocalMat(leg_near_cx, leg_z1 - 0.06, ln_t * DEG));
+        const a_ln_t = a_hip + ln_t * DEG;
+        const M_ln_s = matMul(M_ln_t, makeBoneLocalMat(leg_near_cx, knee_z, 0.0));
+        const M_ln_f = matMul(M_ln_s, makeBoneLocalMat(leg_near_cx, ankle_z, 0.0));
+
+        const M_lf_t = matMul(M_hip, makeBoneLocalMat(leg_far_cx, leg_z1 - 0.06, lf_t * DEG));
+        const a_lf_t = a_hip + lf_t * DEG;
+        const M_lf_s = matMul(M_lf_t, makeBoneLocalMat(leg_far_cx, knee_z, 0.0));
+        const M_lf_f = matMul(M_lf_s, makeBoneLocalMat(leg_far_cx, ankle_z, 0.0));
+
+        const M_t1 = matMul(M_hip, makeBoneLocalMat(tail_root_x, tail_root_z, t1_deg * DEG));
+        const a_t1 = a_hip + t1_deg * DEG;
+        const M_t2 = matMul(M_t1, makeBoneLocalMat(tail_root_x - 0.36 * tail_len, tail_root_z, t2_deg * DEG));
+        const a_t2 = a_t1 + t2_deg * DEG;
+        const M_t3 = matMul(M_t2, makeBoneLocalMat(tail_root_x - 0.70 * tail_len, tail_root_z + 0.04, t3_deg * DEG));
+        const a_t3 = a_t2 + t3_deg * DEG;
+
+        return {
+          floor_z, torso_x0, torso_x1, torso_z0, torso_z1, tw, th,
+          leg_w, leg_h, leg_z0, leg_z1, leg_near_x0, leg_near_x1, leg_far_x0, leg_far_x1,
+          arm_len, arm_h, sh_near_x, sh_near_z, sh_far_x, sh_far_z,
+          tail_len, tail_h, tail_root_x, tail_root_z,
+          hip_z, sx, sz, jump_hz,
+          M_hip, a_hip, M_spine, a_spine, M_chest, a_chest, M_head, a_head, M_ear, a_ear,
+          M_an_u, a_an_u, M_an_f, a_an_f, M_an_h, a_an_h,
+          M_af_u, a_af_u, M_af_f, a_af_f, M_af_h, a_af_h,
+          M_ln_t, a_ln_t, M_ln_s, M_ln_f,
+          M_lf_t, a_lf_t, M_lf_s, M_lf_f,
+          M_t1, a_t1, M_t2, a_t2, M_t3, a_t3,
+        };
+      }
+
+      // ---------------- Skinned Strip Renderer (2D Preserve-Volume Strip Skinning) ----------------
+      function drawSkinnedHorizontalChain(
+        ctx,
+        img,
+        x0, x1, z0, z1,
+        c0, c1,
+        s1, s2, blendHalf,
+        M0, a0, M1, a1, M2, a2,
+        sxHip, szHip,
+        flipU,
+        slices = 52
+      ) {
+        const iw = img.naturalWidth;
+        const ih = img.naturalHeight;
+        const span = c1 - c0;
+        const worldW = x1 - x0;
+        const worldH = z1 - z0;
+        const zMid = 0.5 * (z0 + z1);
+        const hPx = worldH * PPU * szHip;
+
+        function evalSample(uNorm) {
+          const xw = x0 + uNorm * worldW;
+          const t = (xw - c0) / span;
+          const w12 = smoothstep(s1 - blendHalf, s1 + blendHalf, t);
+          const w23 = smoothstep(s2 - blendHalf, s2 + blendHalf, t);
+          const w0 = Math.max(0, 1 - w12);
+          const w2 = w23;
+          const w1 = Math.max(0, w12 - w2);
+          const p0 = matTransform(M0, xw, zMid);
+          const p1 = matTransform(M1, xw, zMid);
+          const p2 = matTransform(M2, xw, zMid);
+          return {
+            xw,
+            wxPos: w0 * p0[0] + w1 * p1[0] + w2 * p2[0],
+            wzPos: w0 * p0[1] + w1 * p1[1] + w2 * p2[1],
+            ang: w0 * a0 + w1 * a1 + w2 * a2,
+          };
+        }
+
+        const samples = new Array(slices + 1);
+        for (let i = 0; i <= slices; i++) samples[i] = evalSample(i / slices);
+
+        // Compute tangent angle from centerline + blended bone angle for silky smooth curve
+        for (let i = 0; i < slices; i++) {
+          const sa = samples[i];
+          const sb = samples[i + 1];
+          const pxA = wx(sa.wxPos), pyA = wz(sa.wzPos);
+          const pxB = wx(sb.wxPos), pyB = wz(sb.wzPos);
+          const cx = 0.5 * (pxA + pxB);
+          const cy = 0.5 * (pyA + pyB);
+          const segLenPx = Math.hypot(pxB - pxA, pyB - pyA);
+          const segAngle = 0.5 * (sa.ang + sb.ang);
+
+          const uA = i / slices;
+          const uB = (i + 1) / slices;
+          const sxSrcA = flipU ? (1 - uB) * iw : uA * iw;
+          const swSrc = iw / slices;
+          // 0.35px source overlap prevents subpixel cracks without darkening outline
+          const srcPad = Math.min(0.45, swSrc * 0.12);
+          const sx0 = Math.max(0, sxSrcA - srcPad);
+          const sx1 = Math.min(iw, sxSrcA + swSrc + srcPad);
+          const dstW = segLenPx + (srcPad * 2 / swSrc) * segLenPx;
+
+          ctx.save();
+          ctx.translate(cx, cy);
+          ctx.rotate(segAngle);
+          if (flipU) ctx.scale(-1, 1);
+          ctx.drawImage(img, sx0, 0, sx1 - sx0, ih, -dstW * 0.5, -hPx * 0.5, dstW, hPx);
+          ctx.restore();
+        }
+      }
+
+      function drawSkinnedVerticalChain(
+        ctx,
+        img,
+        x0, x1, z0, z1,
+        c0, c1,
+        s1, s2, blendHalf,
+        M0, a0, M1, a1, M2, a2,
+        sxHip, szHip,
+        slices = 32
+      ) {
+        const iw = img.naturalWidth;
+        const ih = img.naturalHeight;
+        const span = c1 - c0;
+        const worldW = x1 - x0;
+        const worldH = z1 - z0;
+        const xMid = 0.5 * (x0 + x1);
+        const wPx = worldW * PPU * sxHip;
+
+        function evalSample(vNorm) {
+          // vNorm=0 at top (z1), vNorm=1 at bottom (z0) so src y goes 0 -> ih cleanly
+          const zw = z1 - vNorm * worldH;
+          const t = (zw - c0) / span;
+          const w12 = smoothstep(s1 - blendHalf, s1 + blendHalf, t);
+          const w23 = smoothstep(s2 - blendHalf, s2 + blendHalf, t);
+          const w0 = Math.max(0, 1 - w12);
+          const w2 = w23;
+          const w1 = Math.max(0, w12 - w2);
+          const p0 = matTransform(M0, xMid, zw);
+          const p1 = matTransform(M1, xMid, zw);
+          const p2 = matTransform(M2, xMid, zw);
+          return {
+            wxPos: w0 * p0[0] + w1 * p1[0] + w2 * p2[0],
+            wzPos: w0 * p0[1] + w1 * p1[1] + w2 * p2[1],
+            ang: w0 * a0 + w1 * a1 + w2 * a2,
+          };
+        }
+
+        const samples = new Array(slices + 1);
+        for (let i = 0; i <= slices; i++) samples[i] = evalSample(i / slices);
+
+        for (let i = 0; i < slices; i++) {
+          const sa = samples[i];
+          const sb = samples[i + 1];
+          const pxA = wx(sa.wxPos), pyA = wz(sa.wzPos);
+          const pxB = wx(sb.wxPos), pyB = wz(sb.wzPos);
+          const cx = 0.5 * (pxA + pxB);
+          const cy = 0.5 * (pyA + pyB);
+          const segLenPx = Math.hypot(pxB - pxA, pyB - pyA);
+          const segAngle = 0.5 * (sa.ang + sb.ang);
+
+          const sySrcA = (i / slices) * ih;
+          const shSrc = ih / slices;
+          const srcPad = Math.min(0.45, shSrc * 0.12);
+          const sy0 = Math.max(0, sySrcA - srcPad);
+          const sy1 = Math.min(ih, sySrcA + shSrc + srcPad);
+          const dstH = segLenPx + (srcPad * 2 / shSrc) * segLenPx;
+
+          ctx.save();
+          ctx.translate(cx, cy);
+          ctx.rotate(segAngle);
+          ctx.drawImage(img, 0, sy0, iw, sy1 - sy0, -wPx * 0.5, -dstH * 0.5, wPx, dstH);
+          ctx.restore();
+        }
+      }
+
+      function drawSkinnedTorso(ctx, img, R, slices = 48) {
+        const iw = img.naturalWidth;
+        const ih = img.naturalHeight;
+        const xMid = 0.5 * (R.torso_x0 + R.torso_x1);
+        const wPx = R.tw * PPU * R.sx;
+
+        function evalSample(vNorm) {
+          // vNorm=0 top (z1) -> vNorm=1 bottom (z0)
+          const zw = R.torso_z1 - vNorm * R.th;
+          const t = (zw - R.torso_z0) / R.th;
+          const w_spine = smoothstep(0.12, 0.36, t);
+          const w_chest = smoothstep(0.32, 0.56, t);
+          const w_head = smoothstep(0.54, 0.74, t);
+          const w_ear = smoothstep(0.78, 0.94, t) * 0.40;
+
+          const hip_w = Math.max(0, 1 - w_spine);
+          const spine_w = Math.max(0, w_spine - w_chest);
+          const chest_w = Math.max(0, w_chest - w_head);
+          const head_w = Math.max(0, w_head - w_ear);
+
+          const pH = matTransform(R.M_hip, xMid, zw);
+          const pS = matTransform(R.M_spine, xMid, zw);
+          const pC = matTransform(R.M_chest, xMid, zw);
+          const pHd = matTransform(R.M_head, xMid, zw);
+          const pE = matTransform(R.M_ear, xMid, zw);
+
+          return {
+            wxPos: hip_w * pH[0] + spine_w * pS[0] + chest_w * pC[0] + head_w * pHd[0] + w_ear * pE[0],
+            wzPos: hip_w * pH[1] + spine_w * pS[1] + chest_w * pC[1] + head_w * pHd[1] + w_ear * pE[1],
+            ang: hip_w * R.a_hip + spine_w * R.a_spine + chest_w * R.a_chest + head_w * R.a_head + w_ear * R.a_ear,
+          };
+        }
+
+        const samples = new Array(slices + 1);
+        for (let i = 0; i <= slices; i++) samples[i] = evalSample(i / slices);
+
+        for (let i = 0; i < slices; i++) {
+          const sa = samples[i];
+          const sb = samples[i + 1];
+          const pxA = wx(sa.wxPos), pyA = wz(sa.wzPos);
+          const pxB = wx(sb.wxPos), pyB = wz(sb.wzPos);
+          const cx = 0.5 * (pxA + pxB);
+          const cy = 0.5 * (pyA + pyB);
+          const segLenPx = Math.hypot(pxB - pxA, pyB - pyA);
+          const segAngle = 0.5 * (sa.ang + sb.ang);
+
+          const sySrcA = (i / slices) * ih;
+          const shSrc = ih / slices;
+          const srcPad = Math.min(0.45, shSrc * 0.12);
+          const sy0 = Math.max(0, sySrcA - srcPad);
+          const sy1 = Math.min(ih, sySrcA + shSrc + srcPad);
+          const dstH = segLenPx + (srcPad * 2 / shSrc) * segLenPx;
+
+          ctx.save();
+          ctx.translate(cx, cy);
+          ctx.rotate(segAngle);
+          ctx.drawImage(img, 0, sy0, iw, sy1 - sy0, -wPx * 0.5, -dstH * 0.5, wPx, dstH);
+          ctx.restore();
+        }
+      }
+
+      // ---------------- Background, Sunbeams, Shadow, Motion Arcs ----------------
+      function drawBackdrop(ctx) {
+        const bg = images.bg;
+        const x0 = wx(-8.0);
+        const y0 = wz(9.0);
+        const w = wx(8.0) - x0;
+        const h = wz(0.0) - y0;
+        ctx.drawImage(bg, x0, y0, w, h);
+      }
+
+      function drawSunBeam(ctx, centerX, centerZ, rx, rz, angleDeg, alphaPeak) {
+        ctx.save();
+        ctx.translate(wx(centerX), wz(centerZ));
+        ctx.rotate(angleDeg * DEG);
+        ctx.scale(rx * PPU, rz * PPU);
+        const grad = ctx.createRadialGradient(0, 0, 0.05, 0, 0, 1.0);
+        grad.addColorStop(0, `rgba(255, 246, 214, ${alphaPeak})`);
+        grad.addColorStop(1, "rgba(255, 246, 214, 0)");
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(0, 0, 1.0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      function drawGroundShadow(ctx, R) {
+        const shadowZ = R.floor_z + 0.055;
+        const sh_scale = 1.0 / (1.0 + 0.55 * Math.max(0, R.jump_hz));
+        const rx = 0.84 * sh_scale * R.sx * PPU;
+        const rz = 0.14 * Math.max(0.45, sh_scale) * PPU;
+
+        ctx.save();
+        ctx.translate(wx(0.02), wz(shadowZ));
+        ctx.scale(rx, rz);
+        const grad = ctx.createRadialGradient(0, 0, 0.12, 0, 0, 1.0);
+        grad.addColorStop(0, "rgba(61, 36, 28, 0.28)");
+        grad.addColorStop(1, "rgba(61, 36, 28, 0)");
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(0, 0, 1.0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      function drawMotionArcs(ctx, R) {
+        const tip_x = R.tail_root_x - R.tail_len + 0.10;
+        const tip_z = R.tail_root_z + 0.08;
+        const arcs = [
+          [[tip_x + 0.10, tip_z + 0.30], [tip_x - 0.12, tip_z + 0.16], [tip_x - 0.18, tip_z - 0.05], 0.022],
+          [[tip_x + 0.00, tip_z + 0.38], [tip_x - 0.24, tip_z + 0.20], [tip_x - 0.30, tip_z - 0.06], 0.018],
+          [[tip_x + 0.12, tip_z - 0.30], [tip_x - 0.08, tip_z - 0.24], [tip_x - 0.18, tip_z - 0.10], 0.018],
+        ];
+        ctx.save();
+        ctx.strokeStyle = "#5E564E";
+        ctx.lineCap = "round";
+        for (const [p0, p1, p2, width] of arcs) {
+          const a = matTransform(R.M_t3, p0[0], p0[1]);
+          const b = matTransform(R.M_t3, p1[0], p1[1]);
+          const c = matTransform(R.M_t3, p2[0], p2[1]);
+          ctx.lineWidth = width * PPU;
+          ctx.beginPath();
+          ctx.moveTo(wx(a[0]), wz(a[1]));
+          ctx.quadraticCurveTo(wx(b[0]), wz(b[1]), wx(c[0]), wz(c[1]));
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      // ---------------- Single Subframe Render ----------------
+      function renderSubframe(ctx, t) {
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "high";
+        ctx.clearRect(0, 0, W, H);
+
+        const R = evaluateRig(t);
+        const activeExpr = getExpressionAtTime(t);
+
+        // 1. Living Room Backdrop + Soft Window Light Shafts
+        drawBackdrop(ctx);
+        drawSunBeam(ctx, 3.2, 5.2, 0.8, 4.5, -38.0, 0.045);
+        drawSunBeam(ctx, 4.8, 4.6, 0.6, 4.2, -38.0, 0.045);
+
+        // 2. Ground Shadow
+        drawGroundShadow(ctx, R);
+
+        // 3. Tail & Motion Arcs
+        if (showMotionArcsAtTime(t)) drawMotionArcs(ctx, R);
+        drawSkinnedHorizontalChain(
+          ctx,
+          images.tail,
+          R.tail_root_x - R.tail_len + 0.12,
+          R.tail_root_x + 0.12,
+          R.tail_root_z - 0.45 * R.tail_h,
+          R.tail_root_z + 0.55 * R.tail_h,
+          R.tail_root_x,
+          R.tail_root_x - R.tail_len,
+          0.36, 0.70, 0.16,
+          R.M_t1, R.a_t1, R.M_t2, R.a_t2, R.M_t3, R.a_t3,
+          R.sx, R.sz,
+          true,
+          40
+        );
+
+        // 4. Leg Far
+        drawSkinnedVerticalChain(
+          ctx,
+          images.leg_far,
+          R.leg_far_x0, R.leg_far_x1, R.leg_z0, R.leg_z1,
+          R.leg_z1 - 0.06, R.floor_z,
+          0.46, 0.76, 0.16,
+          R.M_lf_t, R.a_lf_t, R.M_lf_s, R.a_lf_t, R.M_lf_f, R.a_lf_t,
+          R.sx, R.sz,
+          32
+        );
+
+        // 5. Arm Far
+        drawSkinnedHorizontalChain(
+          ctx,
+          images.arm_far,
+          R.sh_far_x - 0.12,
+          R.sh_far_x - 0.12 + R.arm_len,
+          R.sh_far_z - 0.50 * R.arm_h,
+          R.sh_far_z + 0.50 * R.arm_h,
+          R.sh_far_x,
+          R.sh_far_x + R.arm_len - 0.12,
+          0.48, 0.78, 0.28,
+          R.M_af_u, R.a_af_u, R.M_af_f, R.a_af_f, R.M_af_h, R.a_af_h,
+          R.sx, R.sz,
+          false,
+          52
+        );
+
+        // 6. Leg Near
+        drawSkinnedVerticalChain(
+          ctx,
+          images.leg_near,
+          R.leg_near_x0, R.leg_near_x1, R.leg_z0, R.leg_z1,
+          R.leg_z1 - 0.06, R.floor_z,
+          0.46, 0.76, 0.16,
+          R.M_ln_t, R.a_ln_t, R.M_ln_s, R.a_ln_t, R.M_ln_f, R.a_ln_t,
+          R.sx, R.sz,
+          32
+        );
+
+        // 7. Torso (active expression)
+        drawSkinnedTorso(ctx, images[activeExpr], R, 48);
+
+        // 8. Arm Near (arm_near_open for seamless shoulder)
+        drawSkinnedHorizontalChain(
+          ctx,
+          images.arm_near_open,
+          R.sh_near_x + 0.12 - R.arm_len,
+          R.sh_near_x + 0.12,
+          R.sh_near_z - 0.50 * R.arm_h,
+          R.sh_near_z + 0.50 * R.arm_h,
+          R.sh_near_x,
+          R.sh_near_x - R.arm_len + 0.12,
+          0.48, 0.78, 0.28,
+          R.M_an_u, R.a_an_u, R.M_an_f, R.a_an_f, R.M_an_h, R.a_an_h,
+          R.sx, R.sz,
+          true,
+          52
+        );
+      }
+
+      // ---------------- Main Exported Pure renderFrame(t) ----------------
+      window.renderFrame = function renderFrame(t) {
+        renderSubframe(stageCtx, t);
+      };
+
+      window.getFrameDataUrl = function getFrameDataUrl(t) {
+        window.renderFrame(t);
+        return stageCanvas.toDataURL("image/png");
+      };
+
+      window.buildContactSheet = function buildContactSheet(frames) {
+        // 4x2 grid @ 480x270 each => 1920x540 (scaled neatly onto 1920x1080 or 1920x540)
+        const cols = 4;
+        const rows = Math.ceil(frames.length / cols);
+        const cellW = 480;
+        const cellH = 270;
+        contactCanvas.width = cols * cellW;
+        contactCanvas.height = rows * cellH;
+        contactCtx.fillStyle = "#141418";
+        contactCtx.fillRect(0, 0, contactCanvas.width, contactCanvas.height);
+        contactCtx.imageSmoothingEnabled = true;
+        contactCtx.imageSmoothingQuality = "high";
+
+        frames.forEach((f, idx) => {
+          const t = (f - 1) / FPS;
+          window.renderFrame(t);
+          const col = idx % cols;
+          const row = Math.floor(idx / cols);
+          const dx = col * cellW;
+          const dy = row * cellH;
+          contactCtx.drawImage(stageCanvas, 0, 0, W, H, dx, dy, cellW, cellH);
+
+          contactCtx.fillStyle = "rgba(18, 22, 30, 0.78)";
+          contactCtx.fillRect(dx + 10, dy + 10, 126, 28);
+          contactCtx.fillStyle = "#fff";
+          contactCtx.font = "bold 16px system-ui, sans-serif";
+          contactCtx.fillText(`f${String(f).padStart(3, "0")} (${t.toFixed(2)}s)`, dx + 18, dy + 30);
+        });
+        return contactCanvas.toDataURL("image/png");
+      };
+
+      // ---------------- Interactive Preview Mode (?preview=1) ----------------
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("preview") === "1") {
+        document.body.classList.add("preview-mode");
+        const btnPlay = document.getElementById("btn-play");
+        const scrubber = document.getElementById("scrubber");
+        const readout = document.getElementById("time-readout");
+        let playing = true;
+        let curFrame = 1;
+        let lastTs = performance.now();
+
+        btnPlay.addEventListener("click", () => {
+          playing = !playing;
+          btnPlay.textContent = playing ? "Pause" : "Play";
+          lastTs = performance.now();
+        });
+        scrubber.addEventListener("input", () => {
+          playing = false;
+          btnPlay.textContent = "Play";
+          curFrame = Number(scrubber.value);
+          const t = (curFrame - 1) / FPS;
+          window.renderFrame(t);
+          readout.textContent = `f${String(curFrame).padStart(3, "0")} / ${t.toFixed(2)}s`;
+        });
+
+        window.assetsReady.then(() => {
+          function tick(now) {
+            if (playing) {
+              const dt = (now - lastTs) / 1000;
+              lastTs = now;
+              curFrame += dt * FPS;
+              if (curFrame > FRAME_COUNT) curFrame = 1 + ((curFrame - 1) % FRAME_COUNT);
+              const fInt = Math.max(1, Math.min(FRAME_COUNT, Math.floor(curFrame)));
+              const t = (curFrame - 1) / FPS;
+              window.renderFrame(t);
+              scrubber.value = String(fInt);
+              readout.textContent = `f${String(fInt).padStart(3, "0")} / ${t.toFixed(2)}s`;
+            }
+            requestAnimationFrame(tick);
+          }
+          window.renderFrame(0);
+          requestAnimationFrame(tick);
+        });
+      } else {
+        window.assetsReady.then(() => {
+          window.renderFrame(0);
+        });
+      }
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+node_modules/
+dist/
+release/
+vpn/wireproxy.conf
+.env
+*.log
+html-studio/**/out/
+html-studio/**/out_*/
+blender-studio/**/out/
+*.mp4
+*.blend
+*.blend1
+**/__pycache__/

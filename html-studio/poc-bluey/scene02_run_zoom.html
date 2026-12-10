@@ -1,0 +1,1124 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bluey Scene 02 — Run Loop & Face Zoom (HTML5 Canvas 2D)</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: #141418;
+      color: #f3f0e8;
+      font-family: system-ui, -apple-system, sans-serif;
+      overflow: hidden;
+    }
+    body {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+    }
+    #stage-wrap {
+      position: relative;
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas#stage {
+      width: 1920px;
+      height: 1080px;
+      max-width: 100vw;
+      max-height: 100vh;
+      aspect-ratio: 16 / 9;
+      display: block;
+      background: #f2e6c7;
+    }
+    #controls {
+      display: none;
+      position: fixed;
+      bottom: 16px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: rgba(18, 22, 30, 0.86);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 12px;
+      padding: 8px 14px;
+      gap: 12px;
+      align-items: center;
+      backdrop-filter: blur(8px);
+      z-index: 20;
+    }
+    body.preview-mode #controls { display: flex; }
+    #controls button {
+      background: #4fa6e8;
+      color: #fff;
+      border: none;
+      border-radius: 8px;
+      padding: 6px 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    #controls input[type="range"] { width: 340px; accent-color: #4fa6e8; }
+    #controls span { font-size: 13px; font-variant-numeric: tabular-nums; min-width: 118px; }
+  </style>
+</head>
+<body>
+  <div id="stage-wrap">
+    <canvas id="stage" width="1920" height="1080"></canvas>
+  </div>
+  <div id="controls">
+    <button id="btn-play" type="button">Pause</button>
+    <input id="scrubber" type="range" min="1" max="360" value="1" />
+    <span id="time-readout">f001 / 0.00s</span>
+  </div>
+
+  <script>
+    (() => {
+      const W = 1920;
+      const H = 1080;
+      const FPS = 30;
+      const FRAME_COUNT = 360; // 12.0s @ 30fps
+      const DURATION = FRAME_COUNT / FPS;
+
+      const stageCanvas = document.getElementById("stage");
+      const stageCtx = stageCanvas.getContext("2d", { alpha: false });
+
+      function createOffscreen(w, h) {
+        const c = document.createElement("canvas");
+        c.width = w;
+        c.height = h;
+        return c;
+      }
+      const contactCanvas = createOffscreen(W, H);
+      const contactCtx = contactCanvas.getContext("2d", { alpha: false });
+
+      // ---------------- Math & Easing ----------------
+      function clamp01(x) {
+        return x <= 0 ? 0 : x >= 1 ? 1 : x;
+      }
+      function smoothstep(e0, e1, x) {
+        if (e1 <= e0) return x >= e1 ? 1 : 0;
+        const t = clamp01((x - e0) / (e1 - e0));
+        return t * t * (3 - 2 * t);
+      }
+      function smootherstep(e0, e1, x) {
+        if (e1 <= e0) return x >= e1 ? 1 : 0;
+        const t = clamp01((x - e0) / (e1 - e0));
+        return t * t * t * (t * (t * 6 - 15) + 10);
+      }
+      function plateau_c2(a, b, c, d, x) {
+        return smootherstep(a, b, x) * (1 - smootherstep(c, d, x));
+      }
+      function easeInOutCubic(x) {
+        const t = clamp01(x);
+        return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+      }
+      function mix(a, b, t) {
+        return a + (b - a) * t;
+      }
+      const DEG = Math.PI / 180;
+
+      // ---------------- Camera & World Mapping (Base Ortho 11.40 @ (0.05, 3.92)) ----------------
+      const CAM_X = 0.05;
+      const CAM_Z = 3.92;
+      const ORTHO_W = 11.40;
+      const PPU = W / ORTHO_W;
+
+      function wx(x) { return (x - CAM_X) * PPU + W * 0.5; }
+      function wz(z) { return H * 0.5 - (z - CAM_Z) * PPU; }
+
+      const BASE_FOOT_X = wx(0.02);
+      const BASE_FOOT_Y = wz(1.85);
+
+      // ---------------- 2D Affine Helpers ----------------
+      function matMul(A, B) {
+        return {
+          a: A.a * B.a + A.c * B.b,
+          b: A.b * B.a + A.d * B.b,
+          c: A.a * B.c + A.c * B.d,
+          d: A.b * B.c + A.d * B.d,
+          tx: A.a * B.tx + A.c * B.ty + A.tx,
+          ty: A.b * B.tx + A.d * B.ty + A.ty,
+        };
+      }
+      function matTransform(M, x, z) {
+        return [M.a * x + M.c * z + M.tx, M.b * x + M.d * z + M.ty];
+      }
+      function makeBoneLocalMat(pivotX, pivotZ, angleRad, dx = 0, dz = 0, sx = 1, sz = 1) {
+        const ca = Math.cos(angleRad);
+        const sa = Math.sin(angleRad);
+        const a = ca * sx;
+        const c = sa * sz;
+        const b = -sa * sx;
+        const d = ca * sz;
+        const tx = pivotX + dx - (a * pivotX + c * pivotZ);
+        const ty = pivotZ + dz - (b * pivotX + d * pivotZ);
+        return { a, b, c, d, tx, ty };
+      }
+
+      // ---------------- Asset Loading ----------------
+      const EXPR_NAMES = [
+        "torso_smile",
+        "torso_halfblink",
+        "torso_blink",
+        "torso_talk_mid",
+        "torso_talk",
+        "torso_grin_ee",
+        "torso_laugh",
+      ];
+      const ASSET_FILES = {
+        bg: "assets/bg_living_room.jpg",
+        torso_front: "assets/torso_front.png",
+        torso_back: "assets/torso_back.png",
+        arm_near_open: "assets/arm_near_open.png",
+        arm_far: "assets/arm_far.png",
+        leg_near: "assets/leg_near.png",
+        leg_far: "assets/leg_far.png",
+        tail: "assets/tail.png",
+      };
+      for (const e of EXPR_NAMES) ASSET_FILES[e] = `assets/${e}.png`;
+
+      const images = {};
+      let meta = null;
+
+      function loadImage(src) {
+        return new Promise((resolve, reject) => {
+          const img = new Image();
+          img.onload = () => resolve(img);
+          img.onerror = () => reject(new Error(`Failed to load ${src}`));
+          img.src = src;
+        });
+      }
+
+      // ---------------- Path & Arc-Length Table (Pure Function of t) ----------------
+      // Timeline:
+      // 0.0 - 0.9s: idle + quick crouch anticipation at center
+      // 0.9 - 7.0s: run elliptical loop (~1.5 laps: start center -> right -> far sofa -> left -> near front -> right -> far center)
+      // 7.0 - 9.2s: break out from far center and run straight toward camera
+      // 9.2 - 9.6s: braking settle with damped spring
+      // 9.6 - 12.0s: face close-up hold & "Halo!" greeting
+
+      const CENTER_X = BASE_FOOT_X;
+      const LOOP_CY = 895;
+      const LOOP_RX = 510;
+      const LOOP_RY = 102;
+      const STRIDE_WORLD = 1.28; // world units per full 2*PI run cycle at scale=1
+
+      function evalRawPlacement(t) {
+        if (t <= 0.85) {
+          return { x: CENTER_X, y: BASE_FOOT_Y, scale: 1.0, vxHint: 1.0 };
+        }
+
+        // Loop progress (0.85s .. 7.0s)
+        const uLoopRaw = clamp01((t - 0.85) / (7.0 - 0.85));
+        // Ease in speed smoothly at start of loop, steady through middle, blend into approach near 7.0s
+        const loopEaseIn = smootherstep(0.85, 1.55, t);
+        const uLoop = uLoopRaw * (0.28 + 0.72 * loopEaseIn) / (0.28 + 0.72);
+        // Start theta at PI/2 (bottom/near), sweep 1.5 laps clockwise visually on floor (-2.5*PI):
+        // theta(0)=PI/2 -> 0 (right) -> -PI/2 (far) -> -PI (left) -> -3PI/2 (near) -> -2PI (right) -> -2.5PI (far)
+        const theta = Math.PI * 0.5 - 3.0 * Math.PI * uLoop;
+        const blendInLoop = smootherstep(0.85, 1.45, t);
+
+        const loopX = mix(CENTER_X, CENTER_X + LOOP_RX * Math.cos(theta), blendInLoop);
+        const loopY = mix(BASE_FOOT_Y, LOOP_CY + LOOP_RY * Math.sin(theta), blendInLoop);
+        // Depth scale: sin(theta) = +1 at near (bottom), -1 at far (top)
+        const depthBias = Math.sin(theta);
+        const loopScale = mix(1.0, mix(0.73, 1.12, (depthBias + 1) * 0.5), blendInLoop);
+        // Horizontal tangent of cos(theta) * (-dtheta/dt): d/du cos(theta) = +3PI * sin(theta)
+        const loopVx = Math.sin(theta);
+
+        if (t <= 6.85) {
+          return { x: loopX, y: loopY, scale: loopScale, vxHint: loopVx };
+        }
+
+        // Approach toward camera (6.85s .. 9.35s)
+        const uApp = easeInOutCubic(clamp01((t - 6.85) / (9.35 - 6.85)));
+        // Spring settle on forward stop at 9.25..9.80s
+        let brakeSpring = 0;
+        if (t >= 9.20) {
+          const ts = t - 9.20;
+          brakeSpring = 0.055 * Math.exp(-5.5 * ts) * Math.sin(14.0 * ts);
+        }
+
+        const targetEndX = CENTER_X;
+        const targetEndY = 990;
+        const targetEndScale = 1.24 + brakeSpring;
+
+        const appX = mix(loopX, targetEndX, uApp);
+        const appY = mix(loopY, targetEndY, uApp);
+        const appScale = mix(loopScale, targetEndScale, uApp);
+        const settleFace = smoothstep(7.10, 7.60, t);
+        const vxHint = mix(loopVx, 1.0, settleFace);
+
+        return { x: appX, y: appY, scale: appScale, vxHint };
+      }
+
+      function evalViewAndFacing(t) {
+        // Determine volumetric turnaround view ("right" | "back" | "left" | "front") + facing fx (+1/-1)
+        // Ellipse loop runs 0.85s .. 7.0s (theta: +0.5*PI -> -2.5*PI):
+        //   t ~1.58..2.12s: theta passes 0    (Right Apex -> turns away -> "back")
+        //   t ~3.62..4.20s: theta passes -PI  (Left Apex  -> turns toward -> "front")
+        //   t ~5.72..6.30s: theta passes -2PI (Right Apex2 -> turns away -> "back")
+        //   t ~7.00..8.25s: breaks out from far center straight toward camera -> "front"
+        //   t >= 8.25s:     settles into crisp 3/4 "right" for final run, brake, and close-up!
+        let view = "right";
+        let fx = 1.0;
+        let boundaryDist = 999;
+
+        if (t >= 0.85 && t <= 7.0) {
+          const uLoopRaw = clamp01((t - 0.85) / (7.0 - 0.85));
+          const loopEaseIn = smootherstep(0.85, 1.55, t);
+          const uLoop = (uLoopRaw * (0.28 + 0.72 * loopEaseIn)) / (0.28 + 0.72);
+          const theta = Math.PI * 0.5 - 3.0 * Math.PI * uLoop;
+
+          const turnHalfRad = 0.17 * Math.PI; // ~7-9 frames per Front/Back turn beat
+          if (theta > turnHalfRad) {
+            view = "right";
+            fx = 1.0;
+            boundaryDist = theta - turnHalfRad;
+          } else if (theta >= -turnHalfRad) {
+            view = "back";
+            fx = 1.0;
+            boundaryDist = Math.min(turnHalfRad - theta, theta + turnHalfRad);
+          } else if (theta > -Math.PI + turnHalfRad) {
+            view = "left";
+            fx = -1.0;
+            boundaryDist = Math.min(-turnHalfRad - theta, theta - (-Math.PI + turnHalfRad));
+          } else if (theta >= -Math.PI - turnHalfRad) {
+            view = "front";
+            fx = 1.0;
+            boundaryDist = Math.min((-Math.PI + turnHalfRad) - theta, theta - (-Math.PI - turnHalfRad));
+          } else if (theta > -2 * Math.PI + turnHalfRad) {
+            view = "right";
+            fx = 1.0;
+            boundaryDist = Math.min((-Math.PI - turnHalfRad) - theta, theta - (-2 * Math.PI + turnHalfRad));
+          } else if (theta >= -2 * Math.PI - turnHalfRad) {
+            view = "back";
+            fx = 1.0;
+            boundaryDist = Math.min((-2 * Math.PI + turnHalfRad) - theta, theta - (-2 * Math.PI - turnHalfRad));
+          } else {
+            view = "left";
+            fx = -1.0;
+            boundaryDist = (-2 * Math.PI - turnHalfRad) - theta;
+          }
+        } else if (t > 7.0 && t < 8.25) {
+          view = "front";
+          fx = 1.0;
+          boundaryDist = Math.min(t - 7.0, 8.25 - t) * 1.4;
+        } else {
+          view = "right";
+          fx = 1.0;
+          if (t >= 8.25 && t < 8.6) boundaryDist = (t - 8.25) * 1.4;
+        }
+
+        // Subtle volumetric snap squash (0.90 .. 1.00) on view changes — NEVER flat 2D card squish!
+        const pulse = Math.exp(-Math.pow(boundaryDist / 0.14, 2));
+        const turnSquashX = 1.0 - 0.10 * pulse;
+        return { view, fx: fx * turnSquashX };
+      }
+
+      const TABLE_STEPS = 2400;
+      const pathTable = new Array(TABLE_STEPS + 1);
+
+      function buildPathTable() {
+        let cumDist = 0;
+        let prev = evalRawPlacement(0);
+        for (let i = 0; i <= TABLE_STEPS; i++) {
+          const t = (i / TABLE_STEPS) * DURATION;
+          const cur = evalRawPlacement(t);
+          if (i > 0) {
+            const dx = cur.x - prev.x;
+            const dy = cur.y - prev.y;
+            const stepPx = Math.hypot(dx, dy);
+            const avgScale = 0.5 * (cur.scale + prev.scale);
+            const worldStep = Math.hypot(dx, dy * 1.45) / (PPU * Math.max(0.5, avgScale));
+            const scaleStep = Math.abs(cur.scale - prev.scale) * 2.4;
+            cumDist += Math.max(worldStep, stepPx > 0.01 ? scaleStep : 0);
+          }
+
+          const vf = evalViewAndFacing(t);
+          pathTable[i] = { x: cur.x, y: cur.y, scale: cur.scale, dist: cumDist, fx: vf.fx, view: vf.view };
+          prev = cur;
+        }
+      }
+      buildPathTable();
+
+      function samplePath(t) {
+        const clamped = Math.max(0, Math.min(DURATION, t));
+        const pos = (clamped / DURATION) * TABLE_STEPS;
+        const i0 = Math.min(TABLE_STEPS - 1, Math.floor(pos));
+        const f = pos - i0;
+        const a = pathTable[i0];
+        const b = pathTable[i0 + 1];
+        const nearest = f < 0.5 ? a : b;
+        return {
+          x: mix(a.x, b.x, f),
+          y: mix(a.y, b.y, f),
+          scale: mix(a.scale, b.scale, f),
+          dist: mix(a.dist, b.dist, f),
+          fx: nearest.view === a.view && nearest.view === b.view ? mix(a.fx, b.fx, f) : nearest.fx,
+          view: nearest.view,
+        };
+      }
+
+      window.assetsReady = (async () => {
+        const [metaRes, ...loaded] = await Promise.all([
+          fetch("assets/sprites_meta.json").then((r) => r.json()),
+          ...Object.entries(ASSET_FILES).map(async ([k, src]) => [k, await loadImage(src)]),
+        ]);
+        meta = metaRes;
+        for (const [k, img] of loaded) images[k] = img;
+      })();
+
+      // ---------------- Expression Schedule ----------------
+      const EXPR_SCHEDULE = [
+        [1, "torso_smile"],
+        [12, "torso_halfblink"],
+        [14, "torso_blink"],
+        [17, "torso_halfblink"],
+        [19, "torso_smile"],
+        [27, "torso_grin_ee"],      // start running happy
+        [125, "torso_laugh"],       // ecstatic mid-run
+        [165, "torso_grin_ee"],
+        [212, "torso_laugh"],       // running straight toward camera!
+        [278, "torso_grin_ee"],     // braking smile
+        [289, "torso_smile"],       // close-up hold
+        [297, "torso_halfblink"],   // cute blink in close-up
+        [299, "torso_blink"],
+        [302, "torso_halfblink"],
+        [304, "torso_smile"],
+        [314, "torso_talk_mid"],    // "Ha-lo!" in close-up
+        [317, "torso_talk"],
+        [332, "torso_talk_mid"],
+        [335, "torso_grin_ee"],
+      ];
+
+      function getExpressionAtTime(t) {
+        const f = Math.floor(t * FPS + 1e-6) + 1;
+        let active = "torso_smile";
+        for (const [kf, name] of EXPR_SCHEDULE) {
+          if (f >= kf) active = name;
+          else break;
+        }
+        return active;
+      }
+
+      // ---------------- Pose Evaluation (Idle + Run Cycle + Braking + Close-up) ----------------
+      function evaluatePoseParams(t, pathState) {
+        const runAmt = plateau_c2(0.82, 1.15, 9.05, 9.52, t);
+        const crouchAnt = plateau_c2(0.55, 0.72, 0.85, 1.05, t);
+        const runPhase = (2 * Math.PI * pathState.dist) / STRIDE_WORLD;
+
+        // Braking bounce + subtle close-up breathing
+        let brakeLean = 0;
+        let brakeSquash = 0;
+        if (t >= 9.15 && t <= 9.95) {
+          const tb = t - 9.15;
+          brakeLean = 8.0 * Math.exp(-6.5 * tb) * Math.sin(13.5 * tb);
+          brakeSquash = 0.055 * Math.exp(-7.0 * tb) * Math.sin(14.0 * tb);
+        }
+        const breath = t >= 9.5 ? 0.012 * Math.sin(2.4 * (t - 9.5)) : 0.0;
+
+        // Close-up head phrase tilts (9.6..12.0s)
+        const headPhrase =
+          -3.0 * plateau_c2(9.65, 9.95, 10.45, 10.75, t) +
+          2.6 * plateau_c2(10.55, 10.85, 11.45, 11.80, t);
+
+        // Close-up friendly small wave (10.2..11.8s)
+        const closeWaveEnv = plateau_c2(10.15, 10.55, 11.45, 11.85, t);
+
+        return {
+          runAmt,
+          runPhase,
+          crouchAnt,
+          brakeLean,
+          brakeSquash,
+          breath,
+          headPhrase,
+          closeWaveEnv,
+          t,
+        };
+      }
+
+      function evaluateRig(t, P, view) {
+        const { runAmt, runPhase, crouchAnt, brakeLean, brakeSquash, breath, headPhrase, closeWaveEnv } = P;
+        const isCardFacing = view === "front" || view === "back";
+
+        // Legs: full stride swing on 3/4 ("right"/"left"), alternating vertical stride lift on "front"/"back"
+        const sNear = Math.sin(runPhase);
+        const sFar = Math.sin(runPhase + Math.PI);
+        const recNear = Math.max(0, Math.sin(runPhase - 0.85));
+        const recFar = Math.max(0, Math.sin(runPhase + Math.PI - 0.85));
+
+        const strideLateral = isCardFacing ? 0.25 : 1.0;
+        const ln_t = runAmt * (-36.0 * sNear) * strideLateral;
+        const ln_s = runAmt * (52.0 * recNear) * strideLateral;
+        const ln_f = runAmt * (10.0 * Math.sin(runPhase + 0.6)) * strideLateral;
+
+        const lf_t = runAmt * (-36.0 * sFar) * strideLateral;
+        const lf_s = runAmt * (52.0 * recFar) * strideLateral;
+        const lf_f = runAmt * (10.0 * Math.sin(runPhase + Math.PI + 0.6)) * strideLateral;
+
+        // Vertical alternating foot lift when seen head-on/from-behind so running doesn't look flat
+        const ln_lift = isCardFacing ? runAmt * 0.22 * Math.max(0, sNear) : 0.0;
+        const lf_lift = isCardFacing ? runAmt * 0.22 * Math.max(0, sFar) : 0.0;
+
+        // Body bounce & squash/stretch (2 bounces per stride cycle)
+        const strideLift = Math.abs(Math.sin(runPhase));
+        const runBob = runAmt * (0.075 * strideLift - 0.03);
+        const hip_z = -0.07 * crouchAnt + runBob - 0.04 * Math.max(0, brakeSquash);
+        const sz =
+          (1.0 - 0.05 * crouchAnt) *
+          (1.0 + runAmt * (0.045 * strideLift - 0.025)) *
+          (1.0 - brakeSquash) +
+          breath;
+        const sx = 1.0 / sz;
+
+        // Forward lean in 3/4, upright energetic tilt in Front/Back
+        const leanWeight = isCardFacing ? 0.15 : 1.0;
+        const spine_deg = (6.5 * runAmt + 2.5 * crouchAnt + 0.6 * brakeLean) * leanWeight;
+        const chest_deg = (3.5 * runAmt + 1.5 * crouchAnt + 0.4 * brakeLean) * leanWeight;
+        const head_deg =
+          (-5.5 * runAmt - 2.0 * crouchAnt - 0.4 * brakeLean) * leanWeight +
+          runAmt * (2.2 * Math.sin(2 * runPhase - 0.5)) +
+          headPhrase;
+        const ear_deg = -6.0 * runAmt * Math.abs(Math.sin(runPhase - 0.5)) + 3.0 * brakeSquash;
+
+        // Arms pump opposite to legs; wider shoulder spacing in Front/Back so both arms show clearly
+        let an_u = mix(-88.0, isCardFacing ? -68.0 + 18.0 * sNear : -82.0 + 32.0 * sNear, runAmt);
+        let an_f = mix(4.0, isCardFacing ? -14.0 : -32.0, runAmt);
+        let an_h = mix(2.0, -6.0, runAmt);
+
+        // Close-up friendly mini wave
+        if (closeWaveEnv > 0.001) {
+          const wOsc = Math.sin(7.2 * (t - 10.3));
+          an_u = mix(an_u, 10.0 + 4.0 * wOsc, closeWaveEnv);
+          an_f = mix(an_f, 22.0 + 14.0 * wOsc, closeWaveEnv);
+          an_h = mix(an_h, 10.0 * Math.sin(7.2 * (t - 10.3) - 0.7), closeWaveEnv);
+        }
+
+        const af_u = mix(88.0, isCardFacing ? 68.0 - 18.0 * sNear : 82.0 - 32.0 * sNear, runAmt);
+        const af_f = mix(-4.0, isCardFacing ? 14.0 : -32.0, runAmt);
+        const af_h = mix(-2.0, -6.0, runAmt);
+
+        // Tail streams back & wags happily
+        const t1_deg = -2.0 + 12.0 * runAmt + (8.0 * runAmt + 4.0 * closeWaveEnv) * Math.sin(2 * runPhase + t * 5.0);
+        const t2_deg = -2.0 + (12.0 * runAmt + 5.0 * closeWaveEnv) * Math.sin(2 * runPhase + t * 5.0 - 0.6);
+        const t3_deg = 0.0 + (15.0 * runAmt + 6.0 * closeWaveEnv) * Math.sin(2 * runPhase + t * 5.0 - 1.2);
+
+        // Proportions & Rest Coordinates (identical to POC v4)
+        const floor_z = 1.85;
+        const ppu_torso = 200.0;
+        const tw = meta.sprites.torso_smile.width / ppu_torso;
+        const th = meta.sprites.torso_smile.height / ppu_torso;
+        const torso_z0 = floor_z + 0.60;
+        const torso_z1 = torso_z0 + th;
+        const torso_x0 = -0.5 * tw;
+        const torso_x1 = +0.5 * tw;
+
+        const ppu_leg = 215.0;
+        const leg_w = meta.sprites.leg_near.width / ppu_leg;
+        const leg_h = meta.sprites.leg_near.height / ppu_leg;
+        const leg_z0 = floor_z - 0.035;
+        const leg_z1 = leg_z0 + leg_h;
+        const leg_near_cx = isCardFacing ? -0.28 : -0.26;
+        const leg_far_cx = isCardFacing ? +0.24 : +0.30;
+        const leg_near_x0 = leg_near_cx - 0.38 * leg_w;
+        const leg_near_x1 = leg_near_x0 + leg_w;
+        const leg_far_x0 = leg_far_cx - 0.38 * leg_w;
+        const leg_far_x1 = leg_far_x0 + leg_w;
+
+        const ppu_arm = 240.0;
+        const arm_len = meta.sprites.arm_near_open.width / ppu_arm;
+        const arm_h = (meta.sprites.arm_near_open.height / ppu_arm) * 0.82;
+        const sh_near_x = isCardFacing ? -0.46 : -0.52;
+        const sh_near_z = torso_z0 + 1.02;
+        const sh_far_x = isCardFacing ? +0.52 : +0.52;
+        const sh_far_z = torso_z0 + 1.00;
+
+        const ppu_tail = 215.0;
+        const tail_len = meta.sprites.tail.width / ppu_tail;
+        const tail_h = meta.sprites.tail.height / ppu_tail;
+        const tail_root_x = view === "back" ? 0.04 : isCardFacing ? -0.36 : -0.52;
+        const tail_root_z = view === "back" ? torso_z0 + 0.18 : torso_z0 + 0.30;
+
+        // FK Matrices + Cumulative Angles
+        const M_hip = makeBoneLocalMat(0.0, torso_z0, 0.0, 0.0, hip_z, sx, sz);
+        const a_hip = 0.0;
+
+        const M_spine = matMul(M_hip, makeBoneLocalMat(0.0, torso_z0 + 0.65, spine_deg * DEG));
+        const a_spine = a_hip + spine_deg * DEG;
+
+        const M_chest = matMul(M_spine, makeBoneLocalMat(0.0, torso_z0 + 1.35, chest_deg * DEG));
+        const a_chest = a_spine + chest_deg * DEG;
+
+        const M_head = matMul(M_chest, makeBoneLocalMat(0.0, torso_z0 + 2.05, head_deg * DEG));
+        const a_head = a_chest + head_deg * DEG;
+
+        const M_ear = matMul(M_head, makeBoneLocalMat(0.0, torso_z0 + 2.75, ear_deg * DEG));
+        const a_ear = a_head + ear_deg * DEG;
+
+        const M_an_u = matMul(M_chest, makeBoneLocalMat(sh_near_x, sh_near_z, an_u * DEG));
+        const a_an_u = a_chest + an_u * DEG;
+        const M_an_f = matMul(M_an_u, makeBoneLocalMat(sh_near_x - 0.50 * arm_len, sh_near_z, an_f * DEG));
+        const a_an_f = a_an_u + an_f * DEG;
+        const M_an_h = matMul(M_an_f, makeBoneLocalMat(sh_near_x - 0.78 * arm_len, sh_near_z, an_h * DEG));
+        const a_an_h = a_an_f + an_h * DEG;
+
+        const M_af_u = matMul(M_chest, makeBoneLocalMat(sh_far_x, sh_far_z, af_u * DEG));
+        const a_af_u = a_chest + af_u * DEG;
+        const M_af_f = matMul(M_af_u, makeBoneLocalMat(sh_far_x + 0.50 * arm_len, sh_far_z, af_f * DEG));
+        const a_af_f = a_af_u + af_f * DEG;
+        const M_af_h = matMul(M_af_f, makeBoneLocalMat(sh_far_x + 0.78 * arm_len, sh_far_z, af_h * DEG));
+        const a_af_h = a_af_f + af_h * DEG;
+
+        const knee_z = floor_z + 0.54;
+        const ankle_z = floor_z + 0.22;
+        const M_ln_t = matMul(M_hip, makeBoneLocalMat(leg_near_cx, leg_z1 - 0.06, ln_t * DEG, 0.0, ln_lift));
+        const a_ln_t = a_hip + ln_t * DEG;
+        const M_ln_s = matMul(M_ln_t, makeBoneLocalMat(leg_near_cx, knee_z, ln_s * DEG));
+        const a_ln_s = a_ln_t + ln_s * DEG;
+        const M_ln_f = matMul(M_ln_s, makeBoneLocalMat(leg_near_cx, ankle_z, ln_f * DEG));
+        const a_ln_f = a_ln_s + ln_f * DEG;
+
+        const M_lf_t = matMul(M_hip, makeBoneLocalMat(leg_far_cx, leg_z1 - 0.06, lf_t * DEG, 0.0, lf_lift));
+        const a_lf_t = a_hip + lf_t * DEG;
+        const M_lf_s = matMul(M_lf_t, makeBoneLocalMat(leg_far_cx, knee_z, lf_s * DEG));
+        const a_lf_s = a_lf_t + lf_s * DEG;
+        const M_lf_f = matMul(M_lf_s, makeBoneLocalMat(leg_far_cx, ankle_z, lf_f * DEG));
+        const a_lf_f = a_lf_s + lf_f * DEG;
+
+        const M_t1 = matMul(M_hip, makeBoneLocalMat(tail_root_x, tail_root_z, t1_deg * DEG));
+        const a_t1 = a_hip + t1_deg * DEG;
+        const M_t2 = matMul(M_t1, makeBoneLocalMat(tail_root_x - 0.36 * tail_len, tail_root_z, t2_deg * DEG));
+        const a_t2 = a_t1 + t2_deg * DEG;
+        const M_t3 = matMul(M_t2, makeBoneLocalMat(tail_root_x - 0.70 * tail_len, tail_root_z + 0.04, t3_deg * DEG));
+        const a_t3 = a_t2 + t3_deg * DEG;
+
+        return {
+          floor_z, torso_x0, torso_x1, torso_z0, torso_z1, tw, th,
+          leg_w, leg_h, leg_z0, leg_z1, leg_near_x0, leg_near_x1, leg_far_x0, leg_far_x1,
+          arm_len, arm_h, sh_near_x, sh_near_z, sh_far_x, sh_far_z,
+          tail_len, tail_h, tail_root_x, tail_root_z,
+          hip_z, sx, sz, runAmt, runBob,
+          M_hip, a_hip, M_spine, a_spine, M_chest, a_chest, M_head, a_head, M_ear, a_ear,
+          M_an_u, a_an_u, M_an_f, a_an_f, M_an_h, a_an_h,
+          M_af_u, a_af_u, M_af_f, a_af_f, M_af_h, a_af_h,
+          M_ln_t, a_ln_t, M_ln_s, a_ln_s, M_ln_f, a_ln_f,
+          M_lf_t, a_lf_t, M_lf_s, a_lf_s, M_lf_f, a_lf_f,
+          M_t1, a_t1, M_t2, a_t2, M_t3, a_t3,
+        };
+      }
+
+      // ---------------- Skinned Strip Renderers ----------------
+      function drawSkinnedHorizontalChain(
+        ctx, img, x0, x1, z0, z1, c0, c1, s1, s2, blendHalf,
+        M0, a0, M1, a1, M2, a2, sxHip, szHip, flipU, slices = 52
+      ) {
+        const iw = img.naturalWidth;
+        const ih = img.naturalHeight;
+        const span = c1 - c0;
+        const worldW = x1 - x0;
+        const worldH = z1 - z0;
+        const zMid = 0.5 * (z0 + z1);
+        const hPx = worldH * PPU * szHip;
+
+        function evalSample(uNorm) {
+          const xw = x0 + uNorm * worldW;
+          const t = (xw - c0) / span;
+          const w12 = smoothstep(s1 - blendHalf, s1 + blendHalf, t);
+          const w23 = smoothstep(s2 - blendHalf, s2 + blendHalf, t);
+          const w0 = Math.max(0, 1 - w12);
+          const w2 = w23;
+          const w1 = Math.max(0, w12 - w2);
+          const p0 = matTransform(M0, xw, zMid);
+          const p1 = matTransform(M1, xw, zMid);
+          const p2 = matTransform(M2, xw, zMid);
+          return {
+            wxPos: w0 * p0[0] + w1 * p1[0] + w2 * p2[0],
+            wzPos: w0 * p0[1] + w1 * p1[1] + w2 * p2[1],
+            ang: w0 * a0 + w1 * a1 + w2 * a2,
+          };
+        }
+
+        const samples = new Array(slices + 1);
+        for (let i = 0; i <= slices; i++) samples[i] = evalSample(i / slices);
+
+        for (let i = 0; i < slices; i++) {
+          const sa = samples[i];
+          const sb = samples[i + 1];
+          const pxA = wx(sa.wxPos), pyA = wz(sa.wzPos);
+          const pxB = wx(sb.wxPos), pyB = wz(sb.wzPos);
+          const cx = 0.5 * (pxA + pxB);
+          const cy = 0.5 * (pyA + pyB);
+          const segLenPx = Math.hypot(pxB - pxA, pyB - pyA);
+          const segAngle = 0.5 * (sa.ang + sb.ang);
+
+          const uA = i / slices;
+          const uB = (i + 1) / slices;
+          const sxSrcA = flipU ? (1 - uB) * iw : uA * iw;
+          const swSrc = iw / slices;
+          const dAng = Math.abs(sb.ang - sa.ang);
+          const padDst = dAng * (hPx * 0.55) + 0.9;
+          const padSrc = Math.min(swSrc * 0.35, (padDst / Math.max(1, segLenPx)) * swSrc);
+          const padLeft = i > 0 ? padSrc : 0;
+          const padRight = i < slices - 1 ? padSrc : 0;
+          const sx0 = Math.max(0, sxSrcA - (flipU ? padRight : padLeft));
+          const sx1 = Math.min(iw, sxSrcA + swSrc + (flipU ? padLeft : padRight));
+          const dstLeft = i > 0 ? padDst : 0;
+          const dstRight = i < slices - 1 ? padDst : 0;
+          const dstW = segLenPx + dstLeft + dstRight;
+          const drawX = -segLenPx * 0.5 - (flipU ? dstRight : dstLeft);
+
+          ctx.save();
+          ctx.translate(cx, cy);
+          ctx.rotate(segAngle);
+          if (flipU) ctx.scale(-1, 1);
+          ctx.drawImage(img, sx0, 0, sx1 - sx0, ih, drawX, -hPx * 0.5, dstW, hPx);
+          ctx.restore();
+        }
+      }
+
+      function drawSkinnedVerticalChain(
+        ctx, img, x0, x1, z0, z1, c0, c1, s1, s2, blendHalf,
+        M0, a0, M1, a1, M2, a2, sxHip, szHip, slices = 36
+      ) {
+        const iw = img.naturalWidth;
+        const ih = img.naturalHeight;
+        const span = c1 - c0;
+        const worldW = x1 - x0;
+        const worldH = z1 - z0;
+        const xMid = 0.5 * (x0 + x1);
+        const wPx = worldW * PPU * sxHip;
+
+        function evalSample(vNorm) {
+          const zw = z1 - vNorm * worldH;
+          const t = (zw - c0) / span;
+          const w12 = smoothstep(s1 - blendHalf, s1 + blendHalf, t);
+          const w23 = smoothstep(s2 - blendHalf, s2 + blendHalf, t);
+          const w0 = Math.max(0, 1 - w12);
+          const w2 = w23;
+          const w1 = Math.max(0, w12 - w2);
+          const p0 = matTransform(M0, xMid, zw);
+          const p1 = matTransform(M1, xMid, zw);
+          const p2 = matTransform(M2, xMid, zw);
+          return {
+            wxPos: w0 * p0[0] + w1 * p1[0] + w2 * p2[0],
+            wzPos: w0 * p0[1] + w1 * p1[1] + w2 * p2[1],
+            ang: w0 * a0 + w1 * a1 + w2 * a2,
+          };
+        }
+
+        const samples = new Array(slices + 1);
+        for (let i = 0; i <= slices; i++) samples[i] = evalSample(i / slices);
+
+        for (let i = 0; i < slices; i++) {
+          const sa = samples[i];
+          const sb = samples[i + 1];
+          const pxA = wx(sa.wxPos), pyA = wz(sa.wzPos);
+          const pxB = wx(sb.wxPos), pyB = wz(sb.wzPos);
+          const cx = 0.5 * (pxA + pxB);
+          const cy = 0.5 * (pyA + pyB);
+          const segLenPx = Math.hypot(pxB - pxA, pyB - pyA);
+          const segAngle = 0.5 * (sa.ang + sb.ang);
+
+          const sySrcA = (i / slices) * ih;
+          const shSrc = ih / slices;
+          const dAng = Math.abs(sb.ang - sa.ang);
+          const padDst = dAng * (wPx * 0.55) + 0.9;
+          const padSrc = Math.min(shSrc * 0.35, (padDst / Math.max(1, segLenPx)) * shSrc);
+          const padTop = i > 0 ? padSrc : 0;
+          const padBot = i < slices - 1 ? padSrc : 0;
+          const sy0 = Math.max(0, sySrcA - padTop);
+          const sy1 = Math.min(ih, sySrcA + shSrc + padBot);
+          const dstTop = i > 0 ? padDst : 0;
+          const dstBot = i < slices - 1 ? padDst : 0;
+          const dstH = segLenPx + dstTop + dstBot;
+          const drawY = -segLenPx * 0.5 - dstTop;
+
+          ctx.save();
+          ctx.translate(cx, cy);
+          ctx.rotate(segAngle);
+          ctx.drawImage(img, 0, sy0, iw, sy1 - sy0, -wPx * 0.5, drawY, wPx, dstH);
+          ctx.restore();
+        }
+      }
+
+      function drawSkinnedTorso(ctx, img, R, slices = 56) {
+        const iw = img.naturalWidth;
+        const ih = img.naturalHeight;
+        const xMid = 0.5 * (R.torso_x0 + R.torso_x1);
+        const wPx = R.tw * PPU * R.sx;
+
+        function evalSample(vNorm) {
+          const zw = R.torso_z1 - vNorm * R.th;
+          const t = (zw - R.torso_z0) / R.th;
+          const w_spine = smoothstep(0.12, 0.36, t);
+          const w_chest = smoothstep(0.32, 0.56, t);
+          const w_head = smoothstep(0.54, 0.74, t);
+          const w_ear = smoothstep(0.78, 0.94, t) * 0.40;
+
+          const hip_w = Math.max(0, 1 - w_spine);
+          const spine_w = Math.max(0, w_spine - w_chest);
+          const chest_w = Math.max(0, w_chest - w_head);
+          const head_w = Math.max(0, w_head - w_ear);
+
+          const pH = matTransform(R.M_hip, xMid, zw);
+          const pS = matTransform(R.M_spine, xMid, zw);
+          const pC = matTransform(R.M_chest, xMid, zw);
+          const pHd = matTransform(R.M_head, xMid, zw);
+          const pE = matTransform(R.M_ear, xMid, zw);
+
+          return {
+            wxPos: hip_w * pH[0] + spine_w * pS[0] + chest_w * pC[0] + head_w * pHd[0] + w_ear * pE[0],
+            wzPos: hip_w * pH[1] + spine_w * pS[1] + chest_w * pC[1] + head_w * pHd[1] + w_ear * pE[1],
+            ang: hip_w * R.a_hip + spine_w * R.a_spine + chest_w * R.a_chest + head_w * R.a_head + w_ear * R.a_ear,
+          };
+        }
+
+        const samples = new Array(slices + 1);
+        for (let i = 0; i <= slices; i++) samples[i] = evalSample(i / slices);
+
+        for (let i = 0; i < slices; i++) {
+          const sa = samples[i];
+          const sb = samples[i + 1];
+          const pxA = wx(sa.wxPos), pyA = wz(sa.wzPos);
+          const pxB = wx(sb.wxPos), pyB = wz(sb.wzPos);
+          const cx = 0.5 * (pxA + pxB);
+          const cy = 0.5 * (pyA + pyB);
+          const segLenPx = Math.hypot(pxB - pxA, pyB - pyA);
+          const segAngle = 0.5 * (sa.ang + sb.ang);
+
+          const sySrcA = (i / slices) * ih;
+          const shSrc = ih / slices;
+          const dAng = Math.abs(sb.ang - sa.ang);
+          const padDst = dAng * (wPx * 0.60) + 1.1;
+          const padSrc = Math.min(shSrc * 0.38, (padDst / Math.max(1, segLenPx)) * shSrc);
+          const padTop = i > 0 ? padSrc : 0;
+          const padBot = i < slices - 1 ? padSrc : 0;
+          const sy0 = Math.max(0, sySrcA - padTop);
+          const sy1 = Math.min(ih, sySrcA + shSrc + padBot);
+          const dstTop = i > 0 ? padDst : 0;
+          const dstBot = i < slices - 1 ? padDst : 0;
+          const dstH = segLenPx + dstTop + dstBot;
+          const drawY = -segLenPx * 0.5 - dstTop;
+
+          ctx.save();
+          ctx.translate(cx, cy);
+          ctx.rotate(segAngle);
+          ctx.drawImage(img, 0, sy0, iw, sy1 - sy0, -wPx * 0.5, drawY, wPx, dstH);
+          ctx.restore();
+        }
+      }
+
+      // ---------------- Background, Sunbeams, Shadow ----------------
+      function drawBackdrop(ctx, blurPx) {
+        const bg = images.bg;
+        const x0 = wx(-8.0);
+        const y0 = wz(9.0);
+        const w = wx(8.0) - x0;
+        const h = wz(0.0) - y0;
+        ctx.save();
+        if (blurPx > 0.05) {
+          ctx.filter = `blur(${blurPx.toFixed(2)}px)`;
+        }
+        ctx.drawImage(bg, x0, y0, w, h);
+        ctx.filter = "none";
+        ctx.restore();
+      }
+
+      function drawSunBeam(ctx, centerX, centerZ, rx, rz, angleDeg, alphaPeak) {
+        ctx.save();
+        ctx.translate(wx(centerX), wz(centerZ));
+        ctx.rotate(angleDeg * DEG);
+        ctx.scale(rx * PPU, rz * PPU);
+        const grad = ctx.createRadialGradient(0, 0, 0.05, 0, 0, 1.0);
+        grad.addColorStop(0, `rgba(255, 246, 214, ${alphaPeak})`);
+        grad.addColorStop(1, "rgba(255, 246, 214, 0)");
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(0, 0, 1.0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      function drawGroundShadow(ctx, R) {
+        const shadowZ = R.floor_z + 0.055;
+        const sh_scale = 1.0 / (1.0 + 0.65 * Math.max(0, R.runBob));
+        const rx = 0.86 * sh_scale * R.sx * PPU;
+        const rz = 0.14 * Math.max(0.55, sh_scale) * PPU;
+
+        ctx.save();
+        ctx.translate(wx(0.02), wz(shadowZ));
+        ctx.scale(rx, rz);
+        const grad = ctx.createRadialGradient(0, 0, 0.12, 0, 0, 1.0);
+        grad.addColorStop(0, "rgba(61, 36, 28, 0.30)");
+        grad.addColorStop(1, "rgba(61, 36, 28, 0)");
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(0, 0, 1.0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      // ---------------- Full Scene Render ----------------
+      window.renderFrame = function renderFrame(t) {
+        const ctx = stageCtx;
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "high";
+        ctx.clearRect(0, 0, W, H);
+
+        const pathState = samplePath(t);
+        const pose = evaluatePoseParams(t, pathState);
+        const R = evaluateRig(t, pose, pathState.view);
+        const activeExpr = getExpressionAtTime(t);
+        const torsoImgKey =
+          pathState.view === "front"
+            ? "torso_front"
+            : pathState.view === "back"
+              ? "torso_back"
+              : activeExpr;
+
+        // Compute world -> screen head center for smooth camera zoom lock
+        const headLocalPos = matTransform(R.M_head, 0.0, R.torso_z0 + 2.28);
+        const headLocalPx = wx(headLocalPos[0]);
+        const headLocalPy = wz(headLocalPos[1]);
+        const headScreenX = pathState.x + (headLocalPx - BASE_FOOT_X) * pathState.fx * pathState.scale;
+        const headScreenY = pathState.y + (headLocalPy - BASE_FOOT_Y) * pathState.scale;
+
+        // Camera zoom push-in (7.4s -> 9.6s) interpolated in log space
+        const uZoom = easeInOutCubic(clamp01((t - 7.40) / (9.65 - 7.40)));
+        const camZoom = Math.exp(mix(Math.log(1.0), Math.log(1.72), uZoom));
+        const uCamTrack = smoothstep(7.45, 9.65, t);
+        const targetX = mix(W * 0.5, headScreenX + 18, uCamTrack);
+        const targetY = mix(H * 0.5, headScreenY + 22, uCamTrack);
+
+        // Subtle handheld drift in close-up only
+        const driftAmp = smoothstep(9.4, 10.2, t) * 3.0;
+        const driftX = driftAmp * Math.sin(1.4 * t);
+        const driftY = driftAmp * Math.cos(1.1 * t + 0.6);
+
+        const bgBlurPx = uZoom * 5.5;
+
+        ctx.save();
+        ctx.translate(W * 0.5 + driftX, H * 0.5 + driftY);
+        ctx.scale(camZoom, camZoom);
+        ctx.translate(-targetX, -targetY);
+
+        // 1. Living Room Backdrop + Soft Window Light Shafts (blurred on push-in)
+        drawBackdrop(ctx, bgBlurPx);
+        drawSunBeam(ctx, 3.2, 5.2, 0.8, 4.5, -38.0, 0.045);
+        drawSunBeam(ctx, 4.8, 4.6, 0.6, 4.2, -38.0, 0.045);
+
+        // 2. Ground Shadow (scales with depth, NEVER flipped)
+        ctx.save();
+        ctx.translate(pathState.x, pathState.y);
+        ctx.scale(Math.abs(pathState.fx) * pathState.scale, pathState.scale);
+        ctx.translate(-BASE_FOOT_X, -BASE_FOOT_Y);
+        drawGroundShadow(ctx, R);
+        ctx.restore();
+
+        // 3. Character Group (placed on floor with volumetric turnaround view + depth scale)
+        ctx.save();
+        ctx.translate(pathState.x, pathState.y);
+        ctx.scale(pathState.fx * pathState.scale, pathState.scale);
+        ctx.translate(-BASE_FOOT_X, -BASE_FOOT_Y);
+
+        const drawTail = () =>
+          drawSkinnedHorizontalChain(
+            ctx,
+            images.tail,
+            R.tail_root_x - R.tail_len + 0.12,
+            R.tail_root_x + 0.12,
+            R.tail_root_z - 0.45 * R.tail_h,
+            R.tail_root_z + 0.55 * R.tail_h,
+            R.tail_root_x,
+            R.tail_root_x - R.tail_len,
+            0.36, 0.70, 0.16,
+            R.M_t1, R.a_t1, R.M_t2, R.a_t2, R.M_t3, R.a_t3,
+            R.sx, R.sz,
+            true,
+            40
+          );
+
+        const drawLegFar = () =>
+          drawSkinnedVerticalChain(
+            ctx,
+            images.leg_far,
+            R.leg_far_x0, R.leg_far_x1, R.leg_z0, R.leg_z1,
+            R.leg_z1 - 0.06, R.floor_z,
+            0.42, 0.78, 0.18,
+            R.M_lf_t, R.a_lf_t, R.M_lf_s, R.a_lf_s, R.M_lf_f, R.a_lf_f,
+            R.sx, R.sz,
+            36
+          );
+
+        const drawLegNear = () =>
+          drawSkinnedVerticalChain(
+            ctx,
+            images.leg_near,
+            R.leg_near_x0, R.leg_near_x1, R.leg_z0, R.leg_z1,
+            R.leg_z1 - 0.06, R.floor_z,
+            0.42, 0.78, 0.18,
+            R.M_ln_t, R.a_ln_t, R.M_ln_s, R.a_ln_s, R.M_ln_f, R.a_ln_f,
+            R.sx, R.sz,
+            36
+          );
+
+        const drawArmFar = () =>
+          drawSkinnedHorizontalChain(
+            ctx,
+            images.arm_far,
+            R.sh_far_x - 0.12,
+            R.sh_far_x - 0.12 + R.arm_len,
+            R.sh_far_z - 0.50 * R.arm_h,
+            R.sh_far_z + 0.50 * R.arm_h,
+            R.sh_far_x,
+            R.sh_far_x + R.arm_len - 0.12,
+            0.48, 0.78, 0.34,
+            R.M_af_u, R.a_af_u, R.M_af_f, R.a_af_f, R.M_af_h, R.a_af_h,
+            R.sx, R.sz,
+            false,
+            64
+          );
+
+        const drawArmNear = () =>
+          drawSkinnedHorizontalChain(
+            ctx,
+            images.arm_near_open,
+            R.sh_near_x + 0.12 - R.arm_len,
+            R.sh_near_x + 0.12,
+            R.sh_near_z - 0.50 * R.arm_h,
+            R.sh_near_z + 0.50 * R.arm_h,
+            R.sh_near_x,
+            R.sh_near_x - R.arm_len + 0.12,
+            0.48, 0.78, 0.34,
+            R.M_an_u, R.a_an_u, R.M_an_f, R.a_an_f, R.M_an_h, R.a_an_h,
+            R.sx, R.sz,
+            true,
+            64
+          );
+
+        const drawTorso = () => drawSkinnedTorso(ctx, images[torsoImgKey], R, 56);
+
+        if (pathState.view === "back") {
+          // Back view: legs & arms behind back, tail attached in FRONT of lower back
+          drawLegFar();
+          drawLegNear();
+          drawArmFar();
+          drawArmNear();
+          drawTorso();
+          drawTail();
+        } else if (pathState.view === "front") {
+          // Front view: tail tucked behind torso, symmetric arms on left/right sides
+          drawTail();
+          drawLegFar();
+          drawArmFar();
+          drawLegNear();
+          drawTorso();
+          drawArmNear();
+        } else {
+          // 3/4 view ("right" or "left"): exact POC v4 layer order
+          drawTail();
+          drawLegFar();
+          drawArmFar();
+          drawLegNear();
+          drawTorso();
+          drawArmNear();
+        }
+
+        ctx.restore(); // end character placement
+        ctx.restore(); // end camera
+      };
+
+      window.getFrameDataUrl = function getFrameDataUrl(t) {
+        window.renderFrame(t);
+        return stageCanvas.toDataURL("image/png");
+      };
+
+      window.buildContactSheet = function buildContactSheet(frames) {
+        const cols = 4;
+        const rows = Math.ceil(frames.length / cols);
+        const cellW = 480;
+        const cellH = 270;
+        contactCanvas.width = cols * cellW;
+        contactCanvas.height = rows * cellH;
+        contactCtx.fillStyle = "#141418";
+        contactCtx.fillRect(0, 0, contactCanvas.width, contactCanvas.height);
+        contactCtx.imageSmoothingEnabled = true;
+        contactCtx.imageSmoothingQuality = "high";
+
+        frames.forEach((f, idx) => {
+          const t = (f - 1) / FPS;
+          window.renderFrame(t);
+          const col = idx % cols;
+          const row = Math.floor(idx / cols);
+          const dx = col * cellW;
+          const dy = row * cellH;
+          contactCtx.drawImage(stageCanvas, 0, 0, W, H, dx, dy, cellW, cellH);
+
+          contactCtx.fillStyle = "rgba(18, 22, 30, 0.78)";
+          contactCtx.fillRect(dx + 10, dy + 10, 126, 28);
+          contactCtx.fillStyle = "#fff";
+          contactCtx.font = "bold 16px system-ui, sans-serif";
+          contactCtx.fillText(`f${String(f).padStart(3, "0")} (${t.toFixed(2)}s)`, dx + 18, dy + 30);
+        });
+        return contactCanvas.toDataURL("image/png");
+      };
+
+      // ---------------- Interactive Preview Mode (?preview=1) ----------------
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("preview") === "1") {
+        document.body.classList.add("preview-mode");
+        const btnPlay = document.getElementById("btn-play");
+        const scrubber = document.getElementById("scrubber");
+        const readout = document.getElementById("time-readout");
+        let playing = true;
+        let curFrame = 1;
+        let lastTs = performance.now();
+
+        btnPlay.addEventListener("click", () => {
+          playing = !playing;
+          btnPlay.textContent = playing ? "Pause" : "Play";
+          lastTs = performance.now();
+        });
+        scrubber.addEventListener("input", () => {
+          playing = false;
+          btnPlay.textContent = "Play";
+          curFrame = Number(scrubber.value);
+          const t = (curFrame - 1) / FPS;
+          window.renderFrame(t);
+          readout.textContent = `f${String(curFrame).padStart(3, "0")} / ${t.toFixed(2)}s`;
+        });
+
+        window.assetsReady.then(() => {
+          function tick(now) {
+            if (playing) {
+              const dt = (now - lastTs) / 1000;
+              lastTs = now;
+              curFrame += dt * FPS;
+              if (curFrame > FRAME_COUNT) curFrame = 1 + ((curFrame - 1) % FRAME_COUNT);
+              const fInt = Math.max(1, Math.min(FRAME_COUNT, Math.floor(curFrame)));
+              const t = (curFrame - 1) / FPS;
+              window.renderFrame(t);
+              scrubber.value = String(fInt);
+              readout.textContent = `f${String(fInt).padStart(3, "0")} / ${t.toFixed(2)}s`;
+            }
+            requestAnimationFrame(tick);
+          }
+          window.renderFrame(0);
+          requestAnimationFrame(tick);
+        });
+      } else {
+        window.assetsReady.then(() => {
+          window.renderFrame(0);
+        });
+      }
+    })();
+  </script>
+</body>
+</html>
